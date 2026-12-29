@@ -60,12 +60,23 @@ impl Default for SimConfig {
     }
 }
 
+/// Evento visual leve emitido pela simulação para disparar partículas/efeitos.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub enum VisualEvent {
+    Eat { x: f32, y: f32 },
+    Birth { x: f32, y: f32, species: Species },
+    Kill { x: f32, y: f32 },
+    CannibalTransform { x: f32, y: f32 },
+}
+
 /// Estado completo do ecossistema evolutivo.
 pub struct World {
     pub width: f32,
     pub height: f32,
     pub creatures: Vec<Creature>,
     pub food: Vec<Food>,
+    pub events: Vec<VisualEvent>,
     pub config: SimConfig,
     pub sim_time: f32,
     pub total_births: u64,
@@ -89,6 +100,7 @@ impl World {
             height: height.max(200.0),
             creatures: Vec::with_capacity(128),
             food: Vec::with_capacity(MAX_FOOD),
+            events: Vec::with_capacity(64),
             config,
             sim_time: 0.0,
             total_births: 0,
@@ -229,7 +241,7 @@ impl World {
     }
 
     pub fn season_name(&self) -> &'static str {
-        let norm = (self.sim_time % SEASON_PERIOD) / SEASON_PERIOD;
+        let norm = self.season_norm();
         if norm < 0.25 {
             "Primavera"
         } else if norm < 0.50 {
@@ -239,6 +251,10 @@ impl World {
         } else {
             "Inverno"
         }
+    }
+
+    pub fn season_norm(&self) -> f32 {
+        (self.sim_time % SEASON_PERIOD) / SEASON_PERIOD
     }
 
     /// Encontra a criatura mais próxima de um ponto clicado na tela.
@@ -449,6 +465,9 @@ impl World {
                 if dx * dx + dy * dy <= eat_dist * eat_dist {
                     eaten_food[fi] = true;
                     c.eat_plant(f.energy * plant_efficiency);
+                    if self.events.len() < 120 {
+                        self.events.push(VisualEvent::Eat { x: f.x, y: f.y });
+                    }
                     if c.evolution_level > self.max_evo_level_ever {
                         self.max_evo_level_ever = c.evolution_level;
                     }
@@ -527,6 +546,11 @@ impl World {
                             self.creatures[i].eat_creature(meat_gain, same_species, allow_predators);
                         if turned {
                             self.cannibal_conversions += 1;
+                            if self.events.len() < 120 {
+                                self.events.push(VisualEvent::CannibalTransform { x: px, y: py });
+                            }
+                        } else if self.events.len() < 120 {
+                            self.events.push(VisualEvent::Kill { x: prey_x, y: prey_y });
                         }
                         if self.creatures[i].evolution_level > self.max_evo_level_ever {
                             self.max_evo_level_ever = self.creatures[i].evolution_level;
@@ -571,6 +595,13 @@ impl World {
                 );
                 if child.generation > self.max_generation_ever {
                     self.max_generation_ever = child.generation;
+                }
+                if self.events.len() < 120 {
+                    self.events.push(VisualEvent::Birth {
+                        x: child.x,
+                        y: child.y,
+                        species: child.genome.species,
+                    });
                 }
                 newborns.push(child);
                 remaining_slots -= 1;
