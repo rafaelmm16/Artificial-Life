@@ -1,6 +1,8 @@
 # Artificial-Life — Simulador de Ecossistema Evolutivo em Rust
 
-Um simulador 2D de **Vida Artificial** feito em Rust com [`macroquad`](https://macroquad.rs/) e `rand`. Criaturas digitais nascem com genes aleatórios e evoluem em tempo real através de seleção natural, mutação e competição por recursos.
+**[Jogar Demo Online (WebAssembly)](https://rafaelmm16.github.io/Artificial-Life/)**
+
+Um simulador 2D de **Vida Artificial** feito em Rust com [`macroquad`](https://macroquad.rs/) e `rand`. Criaturas digitais de múltiplas espécies nascem com genes aleatórios, evoluem conforme se alimentam e através de seleção natural em tempo real.
 
 ## Como a evolução funciona
 
