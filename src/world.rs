@@ -722,12 +722,12 @@ fn nearest_food(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::StdRng;
+    use rand::rngs::SmallRng;
     use rand::SeedableRng;
 
     #[test]
     fn multi_species_evolution_and_cannibalism_test() {
-        let mut rng = StdRng::seed_from_u64(42);
+        let mut rng = SmallRng::seed_from_u64(42);
         let mut world = World::new(950.0, 760.0, SimConfig::default(), &mut rng);
         for sec in 0..240 {
             for _ in 0..30 {

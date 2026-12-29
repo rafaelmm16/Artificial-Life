@@ -39,6 +39,7 @@ jobs:
         run: |
           mkdir -p dist
           cp web/index.html dist/
+          cp web/mq_js_bundle.js dist/
           cp target/wasm32-unknown-unknown/release/artificial-life.wasm dist/
           touch dist/.nojekyll
 

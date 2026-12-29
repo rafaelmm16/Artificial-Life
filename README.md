@@ -34,12 +34,12 @@ A **cor** de cada criatura reflete seus genes: tons de verde/ciano indicam herb�
 
 ## Como executar (Desktop)
 
-1. Instale o Rust (caso ainda não tenha): https://rustup.rs/ (no Windows: `winget install Rustlang.Rustup`).
+1. Instale o Rust (caso ainda não tenha) em [rustup.rs](https://rustup.rs/) (no Windows: `winget install Rustlang.Rustup`).
 2. Rode o simulador em modo otimizado:
 
-```bash
-cargo run --release
-```
+   ```bash
+   cargo run --release
+   ```
 
 Para rodar o teste unitário da simulação:
 
@@ -51,23 +51,23 @@ cargo test
 
 1. Adicione o target WebAssembly:
 
-```bash
-rustup target add wasm32-unknown-unknown
-```
+   ```bash
+   rustup target add wasm32-unknown-unknown
+   ```
 
 2. Compile o binário `.wasm`:
 
-```bash
-cargo build --target wasm32-unknown-unknown --release
-```
+   ```bash
+   cargo build --target wasm32-unknown-unknown --release
+   ```
 
 3. Copie o `.wasm` gerado para a pasta `web/` e sirva localmente:
 
-```bash
-cp target/wasm32-unknown-unknown/release/artificial-life.wasm web/
-cd web
-python -m http.server 8080
-```
+   ```bash
+   cp target/wasm32-unknown-unknown/release/artificial-life.wasm web/
+   cd web
+   python -m http.server 8080
+   ```
 
 Abra `http://localhost:8080` no navegador.
 

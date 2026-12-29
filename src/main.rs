@@ -22,7 +22,9 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let mut rng = ::rand::thread_rng();
+    use ::rand::SeedableRng;
+    let seed = (macroquad::miniquad::date::now() * 1_000_000.0) as u64;
+    let mut rng = ::rand::rngs::SmallRng::seed_from_u64(seed);
     let mut ui = UiState::default();
 
     let world_w = (screen_width() - PANEL_WIDTH).max(320.0);
