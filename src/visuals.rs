@@ -1,12 +1,11 @@
 use crate::creature::{Creature, CreatureState};
 use crate::genome::{self, Species};
 use crate::ui::UiState;
-use crate::world::{VisualEvent, World};
+use crate::world::{FoodKind, PheromoneKind, VisualEvent, World, WorldEventKind, ZoneKind};
 use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::prelude::*;
 use std::f32::consts::TAU;
 
-/// Vertex shader padrão compatível com OpenGL Desktop e WebGL1 (GLSL ES 100).
 const DEFAULT_VERTEX_SHADER: &str = r#"#version 100
 attribute vec3 position;
 attribute vec2 texcoord;
@@ -25,8 +24,8 @@ void main() {
 }
 "#;
 
-/// Fragment shader do fundo: meio aquoso/placa de Petri com caustics suaves,
-/// resposta cromática às estações, grade microscópica e vinheta orgânica.
+/// Fragment shader do fundo: placa de Petri com caustics suaves,
+/// resposta às estações, tintura de eventos globais e micro-grade.
 const BACKGROUND_FRAGMENT_SHADER: &str = r#"#version 100
 precision mediump float;
 
@@ -36,34 +35,31 @@ varying lowp vec4 color;
 uniform float u_time;
 uniform vec2 u_resolution;
 uniform float u_season;
+uniform vec3 u_event_tint;
 
 void main() {
     vec2 px = uv * u_resolution;
     vec2 p = px * 0.0085;
 
-    // Camadas de ondas suaves simulando caustics em fluido microscópico
     float w1 = sin(p.x * 1.7 + u_time * 0.45 + cos(p.y * 1.3 - u_time * 0.30));
     float w2 = sin(p.y * 2.1 - u_time * 0.38 + cos(p.x * 1.6 + u_time * 0.25));
     float w3 = sin((p.x + p.y) * 1.2 + u_time * 0.22);
     float caustic = pow(clamp((w1 + w2 + w3) * 0.17 + 0.5, 0.0, 1.0), 3.0);
 
-    // Paleta ambiente modulada suavemente pela estação (0..1)
     float s = u_season * 6.2831853;
     vec3 base_dark = vec3(0.025, 0.036, 0.058);
     vec3 season_tint = vec3(
         0.015 + 0.012 * sin(s - 1.2),
         0.032 + 0.016 * sin(s),
         0.048 + 0.018 * cos(s)
-    );
+    ) + u_event_tint;
 
-    // Gradiente radial suave + vinheta microscópica
     vec2 center = uv - 0.5;
     float dist = length(center * vec2(u_resolution.x / max(u_resolution.y, 1.0), 1.0));
-    float vignette = clamp(1.0 - dist * 0.62, 0.38, 1.0);
+    float vignette = clamp(1.0 - dist * 0.58, 0.42, 1.0);
 
     vec3 col = (base_dark + season_tint * (0.55 + caustic * 1.35)) * vignette;
 
-    // Micro-grade sutil de lâmina de microscópio (espaçamento 64px)
     vec2 grid = abs(fract(px / 64.0 - 0.5) - 0.5) * 64.0;
     float line = 1.0 - smoothstep(0.0, 1.2, min(grid.x, grid.y));
     col += vec3(0.035, 0.060, 0.085) * line * 0.45 * vignette;
@@ -72,7 +68,6 @@ void main() {
 }
 "#;
 
-/// Fragment shader aditivo de bioluminescência/bloom radial exponencial.
 const GLOW_FRAGMENT_SHADER: &str = r#"#version 100
 precision mediump float;
 
@@ -82,14 +77,12 @@ varying lowp vec4 color;
 void main() {
     vec2 d = (uv - 0.5) * 2.0;
     float r2 = dot(d, d);
-    // Decaimento suave com núcleo macio e borda zero garantida em r = 1
     float mask = clamp(1.0 - r2, 0.0, 1.0);
     float glow = exp(-r2 * 3.6) * mask;
     gl_FragColor = vec4(color.rgb, color.a * glow);
 }
 "#;
 
-/// Uma partícula bioluminescente temporária.
 #[derive(Debug, Clone, Copy)]
 struct Particle {
     x: f32,
@@ -102,15 +95,16 @@ struct Particle {
     color: Color,
 }
 
-/// Recursos gráficos (shaders + sprites procedurais + partículas).
 pub struct Visuals {
     bg_material: Material,
     glow_material: Material,
     tex_forager: Texture2D,
     tex_titan: Texture2D,
     tex_swarmer: Texture2D,
+    tex_scavenger: Texture2D,
     tex_predator: Texture2D,
     tex_food: Texture2D,
+    tex_rock: Texture2D,
     particles: Vec<Particle>,
 }
 
@@ -126,6 +120,7 @@ impl Visuals {
                     UniformDesc::new("u_time", UniformType::Float1),
                     UniformDesc::new("u_resolution", UniformType::Float2),
                     UniformDesc::new("u_season", UniformType::Float1),
+                    UniformDesc::new("u_event_tint", UniformType::Float3),
                 ],
                 ..Default::default()
             },
@@ -157,13 +152,14 @@ impl Visuals {
             tex_forager: build_forager_sprite(),
             tex_titan: build_titan_sprite(),
             tex_swarmer: build_swarmer_sprite(),
+            tex_scavenger: build_scavenger_sprite(),
             tex_predator: build_predator_sprite(),
             tex_food: build_food_sprite(),
-            particles: Vec::with_capacity(256),
+            tex_rock: build_rock_sprite(),
+            particles: Vec::with_capacity(280),
         }
     }
 
-    /// Consome eventos da simulação e atualiza a física das partículas.
     pub fn update(&mut self, dt: f32, world: &mut World) {
         let events: Vec<VisualEvent> = world.events.drain(..).collect();
         for ev in events {
@@ -223,40 +219,90 @@ impl Visuals {
         }
     }
 
-    /// Renderiza o fundo fluido com o shader GLSL.
-    pub fn draw_background(&self, world_w: f32, world_h: f32, time: f32, season_norm: f32) {
+    /// Renderiza o fundo fluido no espaço do mundo (acompanha câmera 2D).
+    pub fn draw_background(&self, world: &World, time: f32) {
+        let tint: (f32, f32, f32) = match world.active_event.map(|e| e.kind) {
+            Some(WorldEventKind::IceAge) => (-0.01, 0.025, 0.065),
+            Some(WorldEventKind::AlgaeBloom) => (-0.005, 0.055, 0.015),
+            Some(WorldEventKind::RadiationStorm) => (0.055, -0.005, 0.065),
+            None => (0.0, 0.0, 0.0),
+        };
         self.bg_material.set_uniform("u_time", time);
         self.bg_material
-            .set_uniform("u_resolution", (world_w, world_h));
-        self.bg_material.set_uniform("u_season", season_norm);
+            .set_uniform("u_resolution", (world.width, world.height));
+        self.bg_material
+            .set_uniform("u_season", world.season_norm());
+        self.bg_material.set_uniform("u_event_tint", tint);
 
         gl_use_material(&self.bg_material);
-        draw_rectangle(0.0, 0.0, world_w, world_h, WHITE);
+        draw_rectangle(0.0, 0.0, world.width, world.height, WHITE);
         gl_use_default_material();
+
+        // Borda sutil do limite do mundo (útil ao dar zoom/pan)
+        draw_rectangle_lines(
+            0.0,
+            0.0,
+            world.width,
+            world.height,
+            2.0,
+            Color::new(0.22, 0.30, 0.42, 0.55),
+        );
     }
 
-    /// Renderiza comida, partículas e auras com bloom aditivo + sprites procedurais.
+    /// Renderiza biomas, obstáculos, feromônios, comida, partículas e criaturas.
     pub fn draw_world(&self, world: &World, ui: &UiState, time: f32) {
-        // 1. Camada de brilho bioluminescente aditivo (um único switch de shader para máxima performance)
+        // 1. Biomas / Zonas no chão
+        for z in &world.zones {
+            let pulse = 0.96 + 0.04 * (time * 1.8 + z.x * 0.01).sin();
+            let (fill, ring) = match z.kind {
+                ZoneKind::Oasis => (
+                    Color::new(0.12, 0.65, 0.38, 0.11),
+                    Color::new(0.32, 0.92, 0.58, 0.32),
+                ),
+                ZoneKind::Frost => (
+                    Color::new(0.18, 0.52, 0.92, 0.12),
+                    Color::new(0.48, 0.82, 1.0, 0.34),
+                ),
+                ZoneKind::Radiation => (
+                    Color::new(0.62, 0.18, 0.82, 0.12),
+                    Color::new(0.88, 0.38, 1.0, 0.38),
+                ),
+            };
+            draw_circle(z.x, z.y, z.radius * pulse, fill);
+            draw_circle_lines(z.x, z.y, z.radius * pulse, 1.4, ring);
+        }
+
+        // 2. Camada de brilho bioluminescente aditivo
         gl_use_material(&self.glow_material);
 
-        // Halos de comida (fitoplâncton pulsante)
+        // Feromônios e nuvens de toxina
+        for ph in &world.pheromones {
+            let t = (ph.life / ph.max_life).clamp(0.0, 1.0);
+            let col = match ph.kind {
+                PheromoneKind::FoodTrail => Color::new(0.28, 0.92, 0.72, 0.16 * t),
+                PheromoneKind::Alarm => Color::new(1.0, 0.32, 0.25, 0.22 * t),
+                PheromoneKind::Toxin => Color::new(0.62, 1.0, 0.18, 0.45 * t),
+            };
+            let r = ph.radius * (0.75 + 0.30 * (1.0 - t));
+            draw_rectangle(ph.x - r, ph.y - r, r * 2.0, r * 2.0, col);
+        }
+
+        // Halos de comida (planta verde vs carniça dourada-violeta)
         for f in &world.food {
             let pulse = 0.85 + 0.20 * (time * 3.2 + f.x * 0.05 + f.y * 0.04).sin();
             let halo_r = f.radius * 3.4 * pulse;
-            draw_rectangle(
-                f.x - halo_r,
-                f.y - halo_r,
-                halo_r * 2.0,
-                halo_r * 2.0,
-                Color::new(0.45, 0.98, 0.42, 0.34),
-            );
+            let col = match f.kind {
+                FoodKind::Plant => Color::new(0.45, 0.98, 0.42, 0.34),
+                FoodKind::Carrion => Color::new(0.95, 0.55, 0.92, 0.42),
+            };
+            draw_rectangle(f.x - halo_r, f.y - halo_r, halo_r * 2.0, halo_r * 2.0, col);
         }
 
-        // Halos de criaturas evoluídas (Nv. 2+), ex-canibais e selecionadas
+        // Halos de criaturas evoluídas, ex-canibais, campeão e selecionada
         for c in &world.creatures {
             let col = c.genome.color();
             let is_selected = ui.selected_id == Some(c.id);
+            let is_champion = world.champion_id == Some(c.id);
             let evo_factor = (c.evolution_level.saturating_sub(1) as f32 / 7.0).clamp(0.0, 1.0);
 
             if c.turned_predator {
@@ -268,6 +314,15 @@ impl Visuals {
                     halo * 2.0,
                     halo * 2.0,
                     Color::new(1.0, 0.48, 0.12, 0.55),
+                );
+            } else if is_champion {
+                let halo = c.genome.size * 3.1;
+                draw_rectangle(
+                    c.x - halo,
+                    c.y - halo,
+                    halo * 2.0,
+                    halo * 2.0,
+                    Color::new(1.0, 0.85, 0.25, 0.52),
                 );
             } else if c.evolution_level >= 2 || is_selected {
                 let halo = c.genome.size * (2.0 + 1.1 * evo_factor);
@@ -286,7 +341,7 @@ impl Visuals {
             }
         }
 
-        // Partículas bioluminescentes
+        // Partículas
         for p in &self.particles {
             let t = (p.life / p.max_life).clamp(0.0, 1.0);
             let r = p.radius * (0.5 + 0.8 * t);
@@ -301,15 +356,14 @@ impl Visuals {
 
         gl_use_default_material();
 
-        // 2. Sprites de comida
-        for f in &world.food {
-            let pulse = 0.92 + 0.12 * (time * 3.2 + f.x * 0.05).sin();
-            let sz = f.radius * 2.8 * pulse;
+        // 3. Obstáculos / Rochas
+        for obs in &world.obstacles {
+            let sz = obs.radius * 2.15;
             draw_texture_ex(
-                &self.tex_food,
-                f.x - sz * 0.5,
-                f.y - sz * 0.5,
-                Color::new(0.68, 1.0, 0.50, 0.95),
+                &self.tex_rock,
+                obs.x - sz * 0.5,
+                obs.y - sz * 0.5,
+                Color::new(0.45, 0.52, 0.62, 0.96),
                 DrawTextureParams {
                     dest_size: Some(vec2(sz, sz)),
                     ..Default::default()
@@ -317,9 +371,30 @@ impl Visuals {
             );
         }
 
-        // 3. Criaturas (campo de visão, cauda ondulante, aletas, sprite procedural e olhos)
+        // 4. Sprites de comida
+        for f in &world.food {
+            let pulse = 0.92 + 0.12 * (time * 3.2 + f.x * 0.05).sin();
+            let sz = f.radius * 2.8 * pulse;
+            let tint = match f.kind {
+                FoodKind::Plant => Color::new(0.68, 1.0, 0.50, 0.95),
+                FoodKind::Carrion => Color::new(1.0, 0.68, 0.92, 0.98),
+            };
+            draw_texture_ex(
+                &self.tex_food,
+                f.x - sz * 0.5,
+                f.y - sz * 0.5,
+                tint,
+                DrawTextureParams {
+                    dest_size: Some(vec2(sz, sz)),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 5. Criaturas
         for c in &world.creatures {
             let is_selected = ui.selected_id == Some(c.id);
+            let is_champion = world.champion_id == Some(c.id);
 
             if ui.show_vision || is_selected {
                 let alpha = if is_selected { 0.36 } else { 0.09 };
@@ -343,23 +418,22 @@ impl Visuals {
                 }
             }
 
-            self.draw_creature(c, is_selected, time);
+            self.draw_creature(c, is_selected, is_champion, time);
         }
     }
 
-    fn draw_creature(&self, c: &Creature, is_selected: bool, time: f32) {
+    fn draw_creature(&self, c: &Creature, is_selected: bool, is_champion: bool, time: f32) {
         let color = c.genome.color();
         let r = c.genome.size;
         let dir = vec2(c.angle.cos(), c.angle.sin());
         let perp = vec2(-dir.y, dir.x);
         let pos = vec2(c.x, c.y);
 
-        // Anel suave quando está pronto para reproduzir
         if c.energy_ratio() >= c.genome.repro_threshold * 0.92 {
             draw_circle_lines(c.x, c.y, r + 3.5, 1.2, Color::new(0.95, 1.0, 0.95, 0.36));
         }
 
-        // Cauda articulada ondulante (flagelo senoidal proporcional à velocidade!)
+        // Cauda articulada ondulante
         let speed_t = ((c.genome.speed - genome::MIN_SPEED)
             / (genome::MAX_SPEED - genome::MIN_SPEED))
             .clamp(0.0, 1.0);
@@ -385,7 +459,7 @@ impl Visuals {
             prev = next;
         }
 
-        // Aletas/espinhos evolutivos conforme evolution_level >= 2
+        // Aletas evolutivas
         if c.evolution_level >= 2 {
             let fin_pairs = (c.evolution_level - 1).min(4);
             let fin_color = Color::new(
@@ -406,11 +480,11 @@ impl Visuals {
             }
         }
 
-        // Sprite procedural de alta resolução rotacionado na direção do movimento
         let (tex, scale) = match c.genome.species {
             Species::Forager => (&self.tex_forager, 2.55),
             Species::Titan => (&self.tex_titan, 2.75),
             Species::Swarmer => (&self.tex_swarmer, 2.75),
+            Species::Scavenger => (&self.tex_scavenger, 2.85),
             Species::Predator => (&self.tex_predator, 2.95),
         };
         let draw_sz = r * scale;
@@ -426,7 +500,7 @@ impl Visuals {
             },
         );
 
-        // Mandíbulas animadas para predadores (abrem/fecham ao caçar)
+        // Mandíbulas animadas para predadores
         if c.genome.species == Species::Predator {
             let bite = if c.state == CreatureState::Hunting {
                 0.22 + 0.16 * (time * 14.0 + c.id as f32).sin().abs()
@@ -446,7 +520,7 @@ impl Visuals {
             draw_line(jaw_base_r.x, jaw_base_r.y, jaw_tip_r.x, jaw_tip_r.y, 1.8, jaw_col);
         }
 
-        // Olhos frontais: crescem conforme vision_radius evolui + brilho especular
+        // Olhos frontais
         let vision_t = ((c.genome.vision_radius - genome::MIN_VISION)
             / (genome::MAX_VISION - genome::MIN_VISION))
             .clamp(0.0, 1.0);
@@ -472,6 +546,20 @@ impl Visuals {
             Color::new(0.04, 0.05, 0.08, 1.0),
         );
 
+        // Coroa dourada flutuante sobre o Campeão ("Alfa") atual
+        if is_champion {
+            let bob = (time * 4.0).sin() * 1.6;
+            let cy = c.y - r - 8.5 + bob;
+            let gold = Color::new(1.0, 0.86, 0.24, 0.95);
+            draw_line(c.x - 5.0, cy + 3.0, c.x + 5.0, cy + 3.0, 1.8, gold);
+            draw_line(c.x - 5.0, cy + 3.0, c.x - 6.0, cy - 2.0, 1.6, gold);
+            draw_line(c.x - 6.0, cy - 2.0, c.x - 2.0, cy + 0.5, 1.5, gold);
+            draw_line(c.x - 2.0, cy + 0.5, c.x, cy - 3.5, 1.6, gold);
+            draw_line(c.x, cy - 3.5, c.x + 2.0, cy + 0.5, 1.6, gold);
+            draw_line(c.x + 2.0, cy + 0.5, c.x + 6.0, cy - 2.0, 1.5, gold);
+            draw_line(c.x + 6.0, cy - 2.0, c.x + 5.0, cy + 3.0, 1.6, gold);
+        }
+
         if is_selected {
             draw_circle_lines(c.x, c.y, r + 6.5, 2.0, WHITE);
         }
@@ -479,7 +567,7 @@ impl Visuals {
 }
 
 // ============================================================================
-// Geradores de Sprites Procedurais 64x64 RGBA (orientados para +X / direita)
+// Geradores de Sprites Procedurais 64x64 RGBA
 // ============================================================================
 
 fn make_texture_from_fn<F: Fn(f32, f32) -> Color>(size: u16, f: F) -> Texture2D {
@@ -502,10 +590,8 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Sprite do Forrageiro: célula orgânica translúcida com membrana brilhante e núcleo interno.
 fn build_forager_sprite() -> Texture2D {
     make_texture_from_fn(64, |x, y| {
-        // Ligeiramente oval na direção +X
         let rx = x * 0.92;
         let ry = y * 1.05;
         let d = (rx * rx + ry * ry).sqrt();
@@ -513,22 +599,17 @@ fn build_forager_sprite() -> Texture2D {
         if alpha <= 0.001 {
             return Color::new(0.0, 0.0, 0.0, 0.0);
         }
-
-        // Membrana brilhante na borda + núcleo luminoso interno
         let rim = smoothstep(0.55, 0.78, d);
         let core = 1.0 - smoothstep(0.0, 0.42, ((x + 0.08).powi(2) + y.powi(2)).sqrt());
         let highlight = 1.0 - smoothstep(0.0, 0.36, ((x - 0.24).powi(2) + (y + 0.24).powi(2)).sqrt());
-
         let shade = (0.62 + 0.38 * core + 0.35 * rim + 0.28 * highlight).clamp(0.0, 1.0);
         let a = alpha * (0.76 + 0.24 * rim + 0.18 * core).clamp(0.0, 1.0);
         Color::new(shade, shade, shade, a)
     })
 }
 
-/// Sprite do Titã: carapaça hexagonal blindada com bisel 3D e núcleo brilhante.
 fn build_titan_sprite() -> Texture2D {
     make_texture_from_fn(64, |x, y| {
-        // SDF exata de hexágono regular
         let ax = x.abs();
         let ay = y.abs();
         let d = (ax * 0.8660254 + ay * 0.5).max(ay);
@@ -536,28 +617,22 @@ fn build_titan_sprite() -> Texture2D {
         if alpha <= 0.001 {
             return Color::new(0.0, 0.0, 0.0, 0.0);
         }
-
-        // Borda chanfrada metálica + placas internas
         let bevel = smoothstep(0.56, 0.76, d);
         let ridge = 1.0 - smoothstep(0.0, 0.08, (d - 0.46).abs());
         let core = 1.0 - smoothstep(0.0, 0.35, (x * x + y * y).sqrt());
         let light = (0.68 + 0.30 * bevel + 0.25 * ridge + 0.25 * core - 0.12 * y).clamp(0.0, 1.0);
-
         Color::new(light, light, light, alpha)
     })
 }
 
-/// Sprite do Enxame: corpo hidrodinâmico em losango/gota com listra dorsal luminosa.
 fn build_swarmer_sprite() -> Texture2D {
     make_texture_from_fn(64, |x, y| {
-        // Forma de diamante alongado apontando para +X
         let dx = if x > 0.0 { x * 0.90 } else { -x * 1.15 };
         let d = dx + y.abs() * 1.35;
         let alpha = 1.0 - smoothstep(0.76, 0.88, d);
         if alpha <= 0.001 {
             return Color::new(0.0, 0.0, 0.0, 0.0);
         }
-
         let dorsal = 1.0 - smoothstep(0.0, 0.22, y.abs());
         let rim = smoothstep(0.58, 0.78, d);
         let shade = (0.66 + 0.34 * dorsal + 0.22 * rim).clamp(0.0, 1.0);
@@ -565,10 +640,25 @@ fn build_swarmer_sprite() -> Texture2D {
     })
 }
 
-/// Sprite do Predador: flecha predatória agressiva com crista dorsal e brilho frontal.
+/// Sprite do Necrófago: estrela orgânica de 5 braços com núcleo bioluminescente.
+fn build_scavenger_sprite() -> Texture2D {
+    make_texture_from_fn(64, |x, y| {
+        let r = (x * x + y * y).sqrt();
+        let angle = y.atan2(x);
+        let star_r = 0.64 + 0.22 * (angle * 5.0).cos();
+        let alpha = 1.0 - smoothstep(star_r - 0.07, star_r + 0.05, r);
+        if alpha <= 0.001 {
+            return Color::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let core = 1.0 - smoothstep(0.0, 0.36, r);
+        let rim = smoothstep(star_r - 0.22, star_r, r);
+        let shade = (0.62 + 0.38 * core + 0.28 * rim).clamp(0.0, 1.0);
+        Color::new(shade, shade, shade, alpha)
+    })
+}
+
 fn build_predator_sprite() -> Texture2D {
     make_texture_from_fn(64, |x, y| {
-        // Triângulo/flecha aerodinâmica apontando para +X com recorte traseiro
         let in_front = x <= 0.88;
         let slope = (0.88 - x) * 0.56;
         let side_d = y.abs() - slope;
@@ -583,7 +673,6 @@ fn build_predator_sprite() -> Texture2D {
         if alpha <= 0.001 {
             return Color::new(0.0, 0.0, 0.0, 0.0);
         }
-
         let spine = 1.0 - smoothstep(0.0, 0.18, y.abs());
         let edge = 1.0 - smoothstep(-0.18, -0.02, d);
         let shade = (0.64 + 0.36 * spine + 0.24 * edge).clamp(0.0, 1.0);
@@ -591,7 +680,6 @@ fn build_predator_sprite() -> Texture2D {
     })
 }
 
-/// Sprite da Comida: fitoplâncton orgânico brilhante.
 fn build_food_sprite() -> Texture2D {
     make_texture_from_fn(32, |x, y| {
         let d = (x * x + y * y).sqrt();
@@ -601,6 +689,23 @@ fn build_food_sprite() -> Texture2D {
         }
         let core = 1.0 - smoothstep(0.0, 0.45, d);
         let shade = (0.72 + 0.28 * core).clamp(0.0, 1.0);
+        Color::new(shade, shade, shade, alpha)
+    })
+}
+
+/// Sprite de Rocha/Obstáculo com textura orgânica e iluminação direcional 3D.
+fn build_rock_sprite() -> Texture2D {
+    make_texture_from_fn(64, |x, y| {
+        let angle = y.atan2(x);
+        let r = (x * x + y * y).sqrt();
+        let edge = 0.80 + 0.08 * (angle * 3.0 + 0.7).sin() + 0.05 * (angle * 7.0).cos();
+        let alpha = 1.0 - smoothstep(edge - 0.06, edge + 0.03, r);
+        if alpha <= 0.001 {
+            return Color::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let light = (0.72 - 0.32 * (x * 0.5 + y * 0.8) + 0.14 * (1.0 - r)).clamp(0.28, 1.0);
+        let crater = 1.0 - smoothstep(0.0, 0.26, ((x + 0.22).powi(2) + (y + 0.15).powi(2)).sqrt());
+        let shade = (light - 0.18 * crater).clamp(0.22, 1.0);
         Color::new(shade, shade, shade, alpha)
     })
 }

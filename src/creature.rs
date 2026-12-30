@@ -1,6 +1,4 @@
-use crate::genome::{
-    Genome, Species, MAX_SIZE, MAX_SPEED, MAX_TURN_RATE, MAX_VISION,
-};
+use crate::genome::{Genome, Species, MAX_SIZE, MAX_SPEED, MAX_TURN_RATE, MAX_VISION};
 use rand::Rng;
 use std::f32::consts::TAU;
 
@@ -8,7 +6,7 @@ use std::f32::consts::TAU;
 pub const MEALS_PER_EVOLUTION: u32 = 3;
 pub const MAX_EVOLUTION_LEVEL: u32 = 8;
 
-/// Estado comportamental atual da criatura (útil para inspeção visual).
+/// Estado comportamental atual da criatura.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreatureState {
     Wandering,
@@ -34,6 +32,7 @@ impl CreatureState {
 #[derive(Debug, Clone)]
 pub struct Creature {
     pub id: u64,
+    pub lineage_id: u32,
     pub x: f32,
     pub y: f32,
     pub angle: f32,
@@ -57,6 +56,7 @@ pub struct Creature {
 impl Creature {
     pub fn new<R: Rng>(
         id: u64,
+        lineage_id: u32,
         x: f32,
         y: f32,
         genome: Genome,
@@ -66,15 +66,17 @@ impl Creature {
     ) -> Self {
         let angle = rng.gen_range(0.0..TAU);
         let species_age_bonus = match genome.species {
-            Species::Titan => 30.0,
+            Species::Titan => 32.0,
             Species::Predator => 12.0,
+            Species::Scavenger => 10.0,
             Species::Forager => 5.0,
-            Species::Swarmer => -8.0,
+            Species::Swarmer => -6.0,
         };
         let max_age = 75.0 + genome.size * 4.5 + species_age_bonus + rng.gen_range(-10.0..=15.0);
 
         Self {
             id,
+            lineage_id,
             x,
             y,
             angle,
@@ -104,19 +106,28 @@ impl Creature {
         (self.energy / self.genome.max_energy()).clamp(0.0, 1.0)
     }
 
-    /// Verifica se a criatura está madura e com energia suficiente para se reproduzir.
+    /// Pontuação de sucesso evolutivo usada para eleger o "Campeão" do ecossistema.
+    pub fn fitness_score(&self) -> f32 {
+        self.evolution_level as f32 * 25.0
+            + self.offspring as f32 * 18.0
+            + self.kills as f32 * 14.0
+            + self.generation as f32 * 5.0
+            + self.age * 0.25
+    }
+
     pub fn can_reproduce(&self) -> bool {
         let min_age = match self.genome.species {
             Species::Predator => 12.0,
             Species::Titan => 7.0,
+            Species::Scavenger => 5.0,
             Species::Forager => 4.5,
             Species::Swarmer => 3.5,
         };
         self.age >= min_age && self.energy >= self.genome.max_energy() * self.genome.repro_threshold
     }
 
-    /// Alimenta-se de planta e evolui fisicamente a cada `MEALS_PER_EVOLUTION` refeições.
-    pub fn eat_plant(&mut self, energy_gain: f32) {
+    /// Alimenta-se de planta ou matéria orgânica e evolui fisicamente conforme come.
+    pub fn eat_food(&mut self, energy_gain: f32) {
         self.energy = (self.energy + energy_gain).min(self.genome.max_energy());
         self.food_eaten += 1;
 
@@ -128,7 +139,12 @@ impl Creature {
 
     /// Alimenta-se de outra criatura. Se for da mesma espécie (canibalismo),
     /// desperta o instinto predador e transforma o ser em `Species::Predator`!
-    pub fn eat_creature(&mut self, energy_gain: f32, same_species: bool, allow_predators: bool) -> bool {
+    pub fn eat_creature(
+        &mut self,
+        energy_gain: f32,
+        same_species: bool,
+        allow_predators: bool,
+    ) -> bool {
         self.energy = (self.energy + energy_gain).min(self.genome.max_energy());
         self.food_eaten += 1;
         self.kills += 1;
@@ -139,7 +155,6 @@ impl Creature {
             self.genome.diet = (self.genome.diet + 0.55).clamp(0.68, 1.0);
             self.turned_predator = true;
             just_turned_predator = true;
-            // Transformação predatória traz salto imediato de vigor
             self.evolve_step();
         } else if self.evolution_level < MAX_EVOLUTION_LEVEL && self.kills % 2 == 0 {
             self.evolve_step();
@@ -148,8 +163,6 @@ impl Creature {
         just_turned_predator
     }
 
-    /// Evolução individual conforme o ser come e acumula energia/experiência:
-    /// cresce de tamanho, aumenta velocidade, visão, agilidade e longevidade.
     fn evolve_step(&mut self) {
         if self.evolution_level >= MAX_EVOLUTION_LEVEL {
             return;
@@ -162,14 +175,12 @@ impl Creature {
         self.max_age += 8.0;
     }
 
-    /// Gira suavemente em direção a `desired_angle` respeitando `genome.turn_rate`.
     pub fn steer_toward(&mut self, desired_angle: f32, dt: f32) {
         let diff = shortest_angle_diff(self.angle, desired_angle);
         let max_step = self.genome.turn_rate * dt;
         self.angle = (self.angle + diff.clamp(-max_step, max_step)).rem_euclid(TAU);
     }
 
-    /// Atualiza o comportamento de exploração suave quando não há estímulos no campo de visão.
     pub fn update_wander<R: Rng>(&mut self, dt: f32, rng: &mut R) {
         self.wander_timer -= dt;
         if self.wander_timer <= 0.0 {
@@ -179,24 +190,32 @@ impl Creature {
         self.steer_toward(self.wander_angle, dt);
     }
 
-    /// Move a criatura e desconta o gasto energético proporcional ao esforço real.
-    pub fn step_physics(&mut self, dt: f32, speed_factor: f32, world_w: f32, world_h: f32) {
+    /// Move a criatura considerando multiplicadores ambientais (ex: zona glacial / Era Glacial).
+    pub fn step_physics(
+        &mut self,
+        dt: f32,
+        speed_factor: f32,
+        env_speed_mult: f32,
+        env_cost_mult: f32,
+        world_w: f32,
+        world_h: f32,
+    ) {
         let clamped_factor = speed_factor.clamp(0.25, 1.0);
-        self.current_speed = self.genome.speed * clamped_factor;
+        self.current_speed = self.genome.speed * clamped_factor * env_speed_mult;
 
         self.x = (self.x + self.angle.cos() * self.current_speed * dt).rem_euclid(world_w);
         self.y = (self.y + self.angle.sin() * self.current_speed * dt).rem_euclid(world_h);
 
-        let cost = self.genome.energy_cost_per_sec(clamped_factor) * dt;
+        let cost = self.genome.energy_cost_per_sec(clamped_factor) * env_cost_mult * dt;
         self.energy -= cost;
         self.age += dt;
     }
 
-    /// Cria um filho herdando parte dos traços evoluídos do progenitor + mutação genética.
     pub fn reproduce<R: Rng>(
         &mut self,
         child_id: u64,
         mutation_rate: f32,
+        mutation_strength: f32,
         allow_predators: bool,
         world_w: f32,
         world_h: f32,
@@ -206,12 +225,14 @@ impl Creature {
         self.energy *= 0.50;
         self.offspring += 1;
 
-        let mut child_genome = self.genome.mutate(rng, mutation_rate, allow_predators);
-        // Filhote nasce menor e menos desenvolvido que o adulto evoluído, mas herda parte do ganho
+        let mut child_genome =
+            self.genome
+                .mutate(rng, mutation_rate, mutation_strength, allow_predators);
         let gained = self.evolution_level.saturating_sub(1) as f32;
         child_genome.size = (child_genome.size - 0.32 * gained).clamp(4.5, MAX_SIZE);
         child_genome.speed = (child_genome.speed - 3.0 * gained).clamp(30.0, MAX_SPEED);
-        child_genome.vision_radius = (child_genome.vision_radius - 3.5 * gained).clamp(25.0, MAX_VISION);
+        child_genome.vision_radius =
+            (child_genome.vision_radius - 3.5 * gained).clamp(25.0, MAX_VISION);
 
         let offset_angle = rng.gen_range(0.0..TAU);
         let offset_dist = self.genome.size + child_genome.size + 2.0;
@@ -220,6 +241,7 @@ impl Creature {
 
         Creature::new(
             child_id,
+            self.lineage_id,
             cx,
             cy,
             child_genome,
@@ -230,7 +252,6 @@ impl Creature {
     }
 }
 
-/// Diferença angular mínima entre dois ângulos em radianos no intervalo [-PI, PI].
 pub fn shortest_angle_diff(from: f32, to: f32) -> f32 {
     let mut diff = (to - from).rem_euclid(TAU);
     if diff > std::f32::consts::PI {
